@@ -78,6 +78,56 @@ export async function resumeTaskSprint(taskId: string) {
   };
 }
 
+export async function extendTaskSprint(taskId: string, additionalMinutes: number) {
+  if (
+    !taskId ||
+    !Number.isSafeInteger(additionalMinutes) ||
+    additionalMinutes < 1 ||
+    additionalMinutes > 1440
+  ) {
+    throw new Error("Choose an extension between 1 and 1440 minutes.");
+  }
+
+  const { supabase } = await getAuthenticatedClient();
+  const { data, error } = await supabase.rpc("extend_task_sprint", {
+    p_task_id: taskId,
+    p_additional_minutes: additionalMinutes,
+  });
+
+  if (error) throw new Error(error.message);
+
+  const entries = data as
+    | {
+        segment_id: string;
+        started_at: string;
+        planned_end_at: string;
+        remaining_seconds: number | string;
+        duration_minutes: number;
+      }[]
+    | null;
+  const entry = entries?.[0];
+  if (!entry) throw new Error("The task sprint could not be extended.");
+
+  const durationSeconds = Number(entry.remaining_seconds);
+  if (
+    !Number.isSafeInteger(durationSeconds) ||
+    durationSeconds < 1 ||
+    !Number.isSafeInteger(entry.duration_minutes) ||
+    entry.duration_minutes < 1
+  ) {
+    throw new Error("The task sprint returned invalid duration values.");
+  }
+
+  revalidatePath("/");
+  return {
+    id: entry.segment_id,
+    started_at: entry.started_at,
+    planned_end_at: entry.planned_end_at,
+    duration_seconds: durationSeconds,
+    duration_minutes: entry.duration_minutes,
+  };
+}
+
 export async function getActiveFocusSegment() {
   const { supabase, user } = await getAuthenticatedClient();
   const { data: entry, error } = await supabase

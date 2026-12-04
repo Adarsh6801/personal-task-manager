@@ -291,6 +291,20 @@ export function TaskDashboard({
     [refreshTaskFocusProgress, refreshTodayFocusTime]
   );
 
+  const handleTaskDurationChange = useCallback(
+    (taskId: string, durationMinutes: number) => {
+      setTasks((currentTasks) =>
+        currentTasks.map((task) =>
+          task.id === taskId
+            ? { ...task, duration_minutes: durationMinutes }
+            : task
+        )
+      );
+      void refreshTaskFocusProgress();
+    },
+    [refreshTaskFocusProgress]
+  );
+
   useEffect(() => {
     void refreshTaskFocusProgress();
   }, [refreshTaskFocusProgress]);
@@ -1062,6 +1076,7 @@ export function TaskDashboard({
             completionRequest={completionRequest}
             onStatusChange={handleTimerStatusChange}
             onSegmentEnded={handleSegmentEnded}
+            onTaskDurationChange={handleTaskDurationChange}
             onStartRequestFinished={finishStartRequest}
           />
         </aside>

@@ -1,13 +1,14 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   endFocusSegment,
+  extendTaskSprint,
   getActiveFocusSegment,
   pauseFocusSegment,
 } from "@/app/actions/focus";
 import type { TaskStatus } from "@/types/task";
-import { Pause, Timer } from "lucide-react";
+import { Bell, BellRing, Pause, Plus, Timer } from "lucide-react";
 
 type TimerMode = "focus";
 
@@ -55,6 +56,7 @@ export type FocusTimerStatus = {
 
 const FOCUS_DURATION = 25 * 60;
 const STORAGE_KEY = "focusflow.focus-sprint.v1";
+const ALERTS_STORAGE_KEY = "focusflow.sprint-alerts-enabled";
 
 function createInitialSession(): TimerSession {
   return {
@@ -67,6 +69,18 @@ function createInitialSession(): TimerSession {
     isRunning: false,
     remainingSeconds: 0,
     durationSeconds: FOCUS_DURATION,
+    endsAt: null,
+  };
+}
+
+function createExpiredSession(session: TimerSession): TimerSession {
+  return {
+    ...session,
+    taskStatus: session.taskId ? "active" : null,
+    segmentId: null,
+    segmentStartedAt: null,
+    isRunning: false,
+    remainingSeconds: 0,
     endsAt: null,
   };
 }
@@ -136,11 +150,31 @@ function getErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : "Could not update focus time.";
 }
 
+function playSprintAlarm(context: AudioContext) {
+  const startAt = context.currentTime;
+  [880, 660, 880, 660].forEach((frequency, index) => {
+    const start = startAt + index * 0.45;
+    const oscillator = context.createOscillator();
+    const volume = context.createGain();
+    oscillator.type = "sine";
+    oscillator.frequency.value = frequency;
+    volume.gain.setValueAtTime(0, start);
+    volume.gain.linearRampToValueAtTime(0.18, start + 0.03);
+    volume.gain.setValueAtTime(0.18, start + 0.2);
+    volume.gain.linearRampToValueAtTime(0, start + 0.28);
+    oscillator.connect(volume);
+    volume.connect(context.destination);
+    oscillator.start(start);
+    oscillator.stop(start + 0.3);
+  });
+}
+
 export function FocusTimer({
   startRequest,
   completionRequest,
   onStatusChange,
   onSegmentEnded,
+  onTaskDurationChange,
   onStartRequestFinished,
 }: {
   startRequest?: FocusStartRequest | null;
@@ -151,6 +185,7 @@ export function FocusTimer({
     elapsedSeconds: number,
     taskStatus: TaskStatus
   ) => void;
+  onTaskDurationChange?: (taskId: string, durationMinutes: number) => void;
   onStartRequestFinished?: (taskId: string) => void;
 }) {
   const [session, setSession] = useState<TimerSession>(createInitialSession);
@@ -158,9 +193,166 @@ export function FocusTimer({
   const [isReady, setIsReady] = useState(false);
   const [actionPending, setActionPending] = useState(false);
   const [timerError, setTimerError] = useState<string | null>(null);
+  const [customExtensionMinutes, setCustomExtensionMinutes] = useState("35");
+  const [alertsEnabled, setAlertsEnabled] = useState(false);
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | "unsupported"
+  >("default");
+  const [alertSetupMessage, setAlertSetupMessage] = useState<string | null>(null);
   const handledStartRequest = useRef<number | null>(null);
   const handledCompletionRequest = useRef<number | null>(null);
   const endingSegment = useRef<string | null>(null);
+  const alertsEnabledRef = useRef(false);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const notificationRegistrationRef = useRef<ServiceWorkerRegistration | null>(
+    null
+  );
+
+  useEffect(() => {
+    try {
+      const enabled =
+        window.localStorage.getItem(ALERTS_STORAGE_KEY) === "true";
+      alertsEnabledRef.current = enabled;
+      setAlertsEnabled(enabled);
+      setNotificationPermission(
+        "Notification" in window ? Notification.permission : "unsupported"
+      );
+    } catch (error) {
+      setTimerError(getErrorMessage(error));
+    }
+  }, []);
+
+  useEffect(() => {
+    function unlockAlarmAudio() {
+      if (
+        !alertsEnabledRef.current ||
+        audioContextRef.current ||
+        !window.AudioContext
+      ) {
+        return;
+      }
+
+      const context = new window.AudioContext();
+      audioContextRef.current = context;
+      void context.resume().catch((error: unknown) => {
+        setTimerError(getErrorMessage(error));
+      });
+    }
+
+    window.addEventListener("pointerdown", unlockAlarmAudio);
+    return () => window.removeEventListener("pointerdown", unlockAlarmAudio);
+  }, []);
+
+  const notifySprintFinished = useCallback(
+    async (taskId: string | null, taskTitle: string | null) => {
+      if (!alertsEnabledRef.current) return;
+
+      const failures: string[] = [];
+      const context = audioContextRef.current;
+      if (context) {
+        try {
+          if (context.state === "suspended") await context.resume();
+          playSprintAlarm(context);
+        } catch (error) {
+          failures.push(`Sound alert failed: ${getErrorMessage(error)}`);
+        }
+      }
+
+      if ("Notification" in window && Notification.permission === "granted") {
+        try {
+          const title = "Focus sprint complete";
+          const body = taskTitle
+            ? `Time is up for "${taskTitle}". Add time to continue or mark it complete.`
+            : "Your focus sprint is complete.";
+          const registration = notificationRegistrationRef.current;
+          if (registration) {
+            await registration.showNotification(title, {
+              body,
+              tag: `focusflow-${taskId ?? "sprint"}-${Date.now()}`,
+              data: { url: "/" },
+            });
+          } else {
+            const notification = new Notification(title, { body });
+            notification.onclick = () => window.focus();
+          }
+        } catch (error) {
+          failures.push(`Desktop notification failed: ${getErrorMessage(error)}`);
+        }
+      }
+
+      if (failures.length > 0) setTimerError(failures.join(" "));
+    },
+    []
+  );
+
+  async function enableSprintAlerts() {
+    setAlertSetupMessage(null);
+    setTimerError(null);
+    try {
+      const AudioContextConstructor = window.AudioContext;
+      if (AudioContextConstructor) {
+        const context =
+          audioContextRef.current ?? new AudioContextConstructor();
+        audioContextRef.current = context;
+        if (context.state === "suspended") await context.resume();
+        playSprintAlarm(context);
+      }
+
+      alertsEnabledRef.current = true;
+      setAlertsEnabled(true);
+      window.localStorage.setItem(ALERTS_STORAGE_KEY, "true");
+
+      let registrationError: string | null = null;
+      if ("serviceWorker" in navigator) {
+        try {
+          notificationRegistrationRef.current =
+            await navigator.serviceWorker.register("/sw.js");
+        } catch (error) {
+          registrationError = getErrorMessage(error);
+        }
+      }
+
+      let permission: NotificationPermission | "unsupported" =
+        "Notification" in window ? Notification.permission : "unsupported";
+      if (permission === "default") {
+        permission = await Notification.requestPermission();
+      }
+      setNotificationPermission(permission);
+
+      if (permission === "denied") {
+        setAlertSetupMessage(
+          "Sound is enabled, but desktop notifications are blocked. Allow notifications for this site in your browser settings."
+        );
+      } else if (permission === "unsupported") {
+        setAlertSetupMessage(
+          "Sound is enabled. This browser does not support desktop notifications."
+        );
+      } else if (permission !== "granted") {
+        setAlertSetupMessage(
+          "Sound is enabled. Allow notifications in the browser prompt for desktop popups."
+        );
+      } else {
+        const registration = notificationRegistrationRef.current;
+        if (registration) {
+          await registration.showNotification("FocusFlow alerts enabled", {
+            body: "You will be notified when a task sprint ends.",
+            tag: "focusflow-alerts-test",
+          });
+        } else if ("Notification" in window && permission === "granted") {
+          new Notification("FocusFlow alerts enabled", {
+            body: "You will be notified when a task sprint ends.",
+          });
+        }
+        setAlertSetupMessage(
+          registrationError
+            ? `Sound is enabled, but service worker registration failed: ${registrationError}`
+            : "Alerts enabled. The test sound should have played."
+        );
+      }
+    } catch (error) {
+      setTimerError(getErrorMessage(error));
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -197,7 +389,12 @@ export function FocusTimer({
         console.error("Could not restore the focus timer state.", error);
       }
 
-      if (!restored.taskId || !restored.isRunning) {
+      const awaitingExtension =
+        restored.taskId !== null &&
+        !restored.isRunning &&
+        restored.remainingSeconds === 0 &&
+        restored.segmentId === null;
+      if (!restored.taskId || (!restored.isRunning && !awaitingExtension)) {
         restored = createInitialSession();
       }
 
@@ -233,7 +430,11 @@ export function FocusTimer({
         setTimerError(getErrorMessage(error));
       }
 
-      if (activeLookupSucceeded && !activeSegmentFound) {
+      if (
+        activeLookupSucceeded &&
+        !activeSegmentFound &&
+        restored.isRunning
+      ) {
         restored = createInitialSession();
       }
 
@@ -241,16 +442,14 @@ export function FocusTimer({
 
       let expiredSegmentId: string | null = null;
       let expiredTaskId: string | null = null;
+      let expiredTaskTitle: string | null = null;
       let expiredSegmentSeconds = 0;
       if (restored.isRunning && getRemainingSeconds(restored) === 0) {
         expiredSegmentId = restored.segmentId;
         expiredTaskId = restored.taskId;
+        expiredTaskTitle = restored.taskTitle;
         expiredSegmentSeconds = getSegmentElapsedSeconds(restored);
-        restored = {
-          ...restored,
-          isRunning: false,
-          remainingSeconds: 0,
-        };
+        restored = { ...restored, isRunning: false, remainingSeconds: 0 };
       }
 
       setSession(restored);
@@ -258,12 +457,13 @@ export function FocusTimer({
       setIsReady(true);
 
       if (expiredSegmentId) {
+        void notifySprintFinished(expiredTaskId, expiredTaskTitle);
         pauseFocusSegment(expiredSegmentId)
           .then(() => {
             onSegmentEnded?.(expiredTaskId, expiredSegmentSeconds, "active");
             setSession((current) =>
               current.segmentId === expiredSegmentId
-                ? createInitialSession()
+                ? createExpiredSession(current)
                 : current
             );
           })
@@ -277,7 +477,7 @@ export function FocusTimer({
     return () => {
       cancelled = true;
     };
-  }, [onSegmentEnded]);
+  }, [notifySprintFinished, onSegmentEnded]);
 
   useEffect(() => {
     if (!isReady) return;
@@ -338,6 +538,7 @@ export function FocusTimer({
       if (session.segmentId) {
         if (endingSegment.current === session.segmentId) return;
         endingSegment.current = session.segmentId;
+        void notifySprintFinished(session.taskId, session.taskTitle);
         pauseFocusSegment(session.segmentId)
           .then(() => {
             onSegmentEnded?.(
@@ -347,7 +548,7 @@ export function FocusTimer({
             );
             setSession((current) =>
               current.segmentId === session.segmentId
-                ? createInitialSession()
+                ? createExpiredSession(current)
                 : current
             );
           })
@@ -381,7 +582,7 @@ export function FocusTimer({
     updateCountdown();
     const interval = window.setInterval(updateCountdown, 1000);
     return () => window.clearInterval(interval);
-  }, [isReady, onSegmentEnded, session]);
+  }, [isReady, notifySprintFinished, onSegmentEnded, session]);
 
   useEffect(() => {
     if (!isReady || !startRequest) return;
@@ -501,7 +702,11 @@ export function FocusTimer({
           getSegmentElapsedSeconds(session),
           "active"
         );
-        setSession(createInitialSession());
+        setSession(
+          session.remainingSeconds === 0
+            ? createExpiredSession(session)
+            : createInitialSession()
+        );
         return;
       }
 
@@ -515,13 +720,78 @@ export function FocusTimer({
           getSegmentElapsedSeconds(session),
           "active"
         );
-        setSession(createInitialSession());
+        setSession(
+          getRemainingSeconds(session) === 0
+            ? createExpiredSession(session)
+            : createInitialSession()
+        );
       }
     } catch (error) {
       setTimerError(getErrorMessage(error));
     } finally {
       setActionPending(false);
     }
+  }
+
+  async function extendSprint(additionalMinutes: number) {
+    if (
+      !session.taskId ||
+      session.remainingSeconds !== 0 ||
+      session.isRunning ||
+      session.segmentId !== null ||
+      actionPending
+    ) {
+      return;
+    }
+
+    setActionPending(true);
+    setTimerError(null);
+    try {
+      const extended = await extendTaskSprint(
+        session.taskId,
+        additionalMinutes
+      );
+      const segmentStartedAt = Date.parse(extended.started_at);
+      const endsAt = Date.parse(extended.planned_end_at);
+      if (
+        !Number.isFinite(segmentStartedAt) ||
+        !Number.isFinite(endsAt) ||
+        endsAt <= segmentStartedAt
+      ) {
+        throw new Error("The extended sprint returned invalid timestamps.");
+      }
+
+      setSession({
+        ...session,
+        taskStatus: "in_progress",
+        segmentId: extended.id,
+        segmentStartedAt,
+        isRunning: true,
+        remainingSeconds: extended.duration_seconds,
+        durationSeconds: extended.duration_seconds,
+        endsAt,
+      });
+      setSecondsLeft(extended.duration_seconds);
+      onTaskDurationChange?.(session.taskId, extended.duration_minutes);
+    } catch (error) {
+      setTimerError(getErrorMessage(error));
+    } finally {
+      setActionPending(false);
+    }
+  }
+
+  function handleCustomExtension(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const additionalMinutes = Number(customExtensionMinutes);
+    if (
+      !Number.isSafeInteger(additionalMinutes) ||
+      additionalMinutes < 1 ||
+      additionalMinutes > 1440
+    ) {
+      setTimerError("Enter an extension between 1 and 1440 minutes.");
+      return;
+    }
+    void extendSprint(additionalMinutes);
   }
 
   return (
@@ -531,24 +801,60 @@ export function FocusTimer({
           <Timer className="h-4 w-4 text-indigo-500" />
           Focus Sprint
         </div>
-        {session.taskId && (
-          <span className="rounded-lg bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
-            Task sprint
-          </span>
-        )}
+        <div className="flex items-center gap-2">
+          {session.taskId && (
+            <span className="rounded-lg bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+              Task sprint
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => void enableSprintAlerts()}
+            className="flex items-center gap-1 rounded-lg border border-zinc-200 px-2 py-1.5 text-[11px] font-medium text-zinc-600 transition hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+            aria-label={
+              alertsEnabled ? "Test sprint alert" : "Enable sprint alerts"
+            }
+            title={
+              alertsEnabled
+                ? "Play a test sound and notification"
+                : "Enable sound and desktop notifications"
+            }
+          >
+            {alertsEnabled ? (
+              <BellRing className="h-3.5 w-3.5 text-indigo-500" />
+            ) : (
+              <Bell className="h-3.5 w-3.5" />
+            )}
+            {alertsEnabled ? "Test alert" : "Enable alerts"}
+          </button>
+        </div>
       </div>
+
+      <p
+        aria-live="polite"
+        className="mt-2 text-[11px] text-zinc-500 dark:text-zinc-400"
+      >
+        {alertSetupMessage ??
+          (alertsEnabled
+            ? notificationPermission === "denied"
+              ? "Sound is enabled; allow browser notifications for desktop popups."
+              : "Sound and desktop alerts are enabled."
+            : "Enable alerts to hear a sound and get a desktop popup when time is up.")}
+      </p>
 
       <div className="my-3 flex items-baseline justify-between">
         <span className="font-mono text-3xl font-bold tracking-tight">
           {session.taskId ? `${mins}:${secs}` : "--:--"}
         </span>
-        {session.taskId && (
+        {session.taskId && (session.isRunning || session.segmentId !== null) && (
           <button
             type="button"
             disabled={!isReady || actionPending}
             onClick={toggleTimer}
             className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white transition hover:bg-indigo-500 disabled:opacity-50"
-            aria-label={session.isRunning ? "Pause task sprint" : "Retry pausing task sprint"}
+            aria-label={
+              session.isRunning ? "Pause task sprint" : "Retry pausing task sprint"
+            }
             title={session.isRunning ? "Pause task sprint" : "Retry pause"}
           >
             <Pause className="h-4 w-4" />
@@ -559,12 +865,68 @@ export function FocusTimer({
       <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">
         {session.taskTitle
           ? session.remainingSeconds === 0
-            ? `Sprint finished · ${session.taskTitle}`
+            ? `Estimate reached · ${session.taskTitle}`
             : session.isRunning
               ? `Working on: ${session.taskTitle}`
               : `Paused · ${session.taskTitle}`
           : "Select a task to start or resume its sprint"}
       </p>
+      {session.taskId &&
+        session.remainingSeconds === 0 &&
+        !session.isRunning &&
+        session.segmentId === null && (
+          <div className="mt-4 border-t border-zinc-100 pt-3 dark:border-zinc-800">
+            <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+              Estimate reached. Add time to keep working; completed focus time is saved.
+            </p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {[5, 15, 35].map((minutes) => (
+                <button
+                  key={minutes}
+                  type="button"
+                  disabled={actionPending}
+                  onClick={() => void extendSprint(minutes)}
+                  className="rounded-lg border border-indigo-200 px-2.5 py-1.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-50 disabled:opacity-50 dark:border-indigo-900 dark:text-indigo-300 dark:hover:bg-indigo-950/60"
+                >
+                  <Plus className="mr-1 inline h-3 w-3" />
+                  {minutes} min
+                </button>
+              ))}
+            </div>
+            <form
+              onSubmit={handleCustomExtension}
+              className="mt-2 flex items-center gap-2"
+            >
+              <label
+                htmlFor="sprint-extension-minutes"
+                className="text-xs text-zinc-500 dark:text-zinc-400"
+              >
+                Custom:
+              </label>
+              <input
+                id="sprint-extension-minutes"
+                type="number"
+                min="1"
+                max="1440"
+                step="1"
+                required
+                value={customExtensionMinutes}
+                onChange={(event) =>
+                  setCustomExtensionMinutes(event.target.value)
+                }
+                aria-label="Additional sprint minutes"
+                className="w-20 rounded-lg border border-zinc-200 bg-white px-2 py-1.5 text-xs outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-950"
+              />
+              <button
+                type="submit"
+                disabled={actionPending}
+                className="rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+              >
+                Add time &amp; continue
+              </button>
+            </form>
+          </div>
+        )}
       {timerError && (
         <p
           role="alert"

@@ -375,6 +375,66 @@ begin
 end;
 $$;
 
+create or replace function public.extend_task_sprint(
+  p_task_id uuid,
+  p_additional_minutes integer
+)
+returns table (
+  segment_id uuid,
+  started_at timestamptz,
+  planned_end_at timestamptz,
+  remaining_seconds bigint,
+  duration_minutes integer
+)
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  task_record public.tasks%rowtype;
+begin
+  if p_additional_minutes < 1 or p_additional_minutes > 1440 then
+    raise exception 'Sprint extension must be between 1 and 1440 minutes.'
+      using errcode = '22023';
+  end if;
+
+  select *
+  into task_record
+  from public.tasks as tasks
+  where tasks.id = p_task_id
+    and tasks.user_id = auth.uid()
+  for update;
+
+  if not found then
+    raise exception 'Task not found or inaccessible.' using errcode = 'P0002';
+  end if;
+
+  if task_record.status <> 'active' then
+    raise exception 'Pause the task sprint before extending its estimate.'
+      using errcode = 'P0001';
+  end if;
+
+  if task_record.duration_minutes > 2147483647 - p_additional_minutes then
+    raise exception 'The task estimate is too large to extend.'
+      using errcode = '22003';
+  end if;
+
+  update public.tasks as tasks
+  set duration_minutes = tasks.duration_minutes + p_additional_minutes
+  where tasks.id = task_record.id
+  returning * into task_record;
+
+  return query
+  select
+    sprint.segment_id,
+    sprint.started_at,
+    sprint.planned_end_at,
+    sprint.remaining_seconds,
+    task_record.duration_minutes
+  from public.resume_task_sprint(p_task_id) as sprint;
+end;
+$$;
+
 create or replace function public.get_task_focus_progress()
 returns table (task_id uuid, focused_seconds bigint)
 language sql
@@ -410,6 +470,9 @@ grant execute on function public.pause_task_sprint(uuid) to authenticated;
 
 revoke all on function public.resume_task_sprint(uuid) from public, anon;
 grant execute on function public.resume_task_sprint(uuid) to authenticated;
+
+revoke all on function public.extend_task_sprint(uuid, integer) from public, anon;
+grant execute on function public.extend_task_sprint(uuid, integer) to authenticated;
 
 revoke all on function public.get_task_focus_progress() from public, anon;
 grant execute on function public.get_task_focus_progress() to authenticated;
